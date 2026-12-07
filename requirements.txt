@@ -4,3 +4,6 @@ BeautifulSoup4
 pandas
 thefuzz
 matplotlib
+curl_cffi
+fake_useragent
+lxml
