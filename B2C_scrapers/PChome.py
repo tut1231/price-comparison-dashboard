@@ -235,25 +235,3 @@ def search_pchome(keyword: str, page: int = 1, max_pages: int = 3) -> pd.DataFra
       exact_match=False,
       use_ecapi_price=True,
   )
-
-
-if __name__ == "__main__":
-  kw = input("請輸入搜尋關鍵字（直接 Enter 預設『筆電』）：").strip() or "筆電"
-
-  df = fetch_pchome_pages(
-      keyword=kw,
-      start_page=1,
-      max_pages=7,
-      page_count=50,
-      exact_match=False,
-      use_ecapi_price=True,
-  )
-
-  Path("data").mkdir(exist_ok=True)
-  output_path = Path("data/pchome.csv")
-  df.to_csv(output_path, index=False, encoding="utf-8-sig")
-
-  print(f"關鍵字「{kw}」共抓到 {len(df)} 筆資料")
-  print(f"已存檔至 {output_path}，共 {len(df)} 筆")
-  if not df.empty:
-    print(df[["品名", "原價", "售價", "折扣(%)"]].head())
