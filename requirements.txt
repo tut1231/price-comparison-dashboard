@@ -1,8 +1,8 @@
 streamlit
 requests
-BeautifulSoup4
+beautifulsoup4
 pandas
-thefuzz
+thefuzz[speedup]
 matplotlib
 curl_cffi
 fake_useragent
