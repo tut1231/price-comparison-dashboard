@@ -7,3 +7,4 @@ matplotlib
 curl_cffi
 fake_useragent
 lxml
+ruff

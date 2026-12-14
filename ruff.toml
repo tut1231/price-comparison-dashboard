@@ -1,0 +1,27 @@
+# Ruff 設定：程式碼檢查（lint）與自動排版（format）
+# 檢查：ruff check .        自動修正：ruff check . --fix
+# 排版：ruff format .
+
+target-version = "py311"
+line-length = 100
+
+[lint]
+select = [
+    "E",   # pycodestyle 錯誤
+    "W",   # pycodestyle 警告
+    "F",   # Pyflakes：未使用的 import／變數、未定義名稱
+    "I",   # isort：import 排序
+    "B",   # flake8-bugbear：常見的 bug 寫法
+    "UP",  # pyupgrade：改用新版 Python 語法
+    "SIM", # flake8-simplify：可以寫得更簡單的地方
+]
+ignore = [
+    "E501", # 行太長交給 formatter 處理
+]
+
+[lint.per-file-ignores]
+# notebook 是實驗用，允許 import 不在最上面
+"*.ipynb" = ["E402"]
+
+[format]
+quote-style = "double"
