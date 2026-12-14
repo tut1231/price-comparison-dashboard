@@ -189,7 +189,7 @@ def _cached_comparison_data(
     platforms: tuple[str, ...],
 ) -> pd.DataFrame:
     """實際負責抓取與快取多平台資料的底層函式"""
-    clean_kw = query_keyword.strip()
+    clean_kw = "".join((query_keyword or "").split())  # 去空白
     if not clean_kw or not platforms:
         return pd.DataFrame(columns=COLUMNS)
 
