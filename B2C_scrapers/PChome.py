@@ -1,31 +1,22 @@
-import random  # 讓連續抓資料時每次休息的秒數不一樣，避免因為固定同時間而被封鎖。
+import random  # 讓連續抓資料時每次休息的秒數不一樣，避免因為固定同時間而被封鎖
 import time  # 在連續請求之間做短暫停頓，避免短時間內打太多 API 請求
+from pathlib import Path
 
-import pandas as pd  # 把抓到的商品轉成 DataFrame、將價格轉為數值（pd.to_numeric）、檢查空值（pd.notna）以及計算折扣百分比。
-import requests  # 向 PChome 搜尋列表 API
-from fake_useragent import UserAgent  # 模擬一般瀏覽器身分
+import pandas as pd  # 把抓到的商品轉成 DataFrame、將價格轉為數值（pd.to_numeric）、檢查空值（pd.notna）以及計算折扣百分比
+from curl_cffi import requests  # 模擬瀏覽器 TLS 指紋發送 HTTP 請求
 
 SEARCH_URL = "https://ecshweb.pchome.com.tw/search/v4.3/all/results"  # 搜尋列表 API
 PROD_API_URL = "https://ecapi-cdn.pchome.com.tw/ecshop/prodapi/v2/prod"  # 批次價格 API（Price.M=原價, Price.P=促銷價）
 PRODUCT_URL = "https://24h.pchome.com.tw/prod/"  # 產品 Base URL
 PHOTO_BASE_URL = "https://cs-a.ecimg.tw"  # 商品圖片 Base URL
-PROD_FIELDS = "Id,Name,Price"  # 為ecapi-cdn API 的 fields的參數值
-
-ua = UserAgent()
-HEADERS = {
-    "User-Agent": ua.random,  # 隨機產生ua
-}
+PROD_FIELDS = "Id,Name,Price"  # 為 ecapi-cdn API 的 fields 參數值
 
 
-def _build_photo_url(prod):
-    # 組合 PChome 商品圖片網址（使用 PicB 大圖）
-    raw_pic = (
-        str(prod.get("PicB") or "")
-        .strip()
-        .lstrip("/")  # PicB 是 None 或空字串，會先變成 ""
-    )
+def _build_photo_url(prod) -> str:
+    """組合 PChome 商品圖片網址（使用 PicB 大圖），沒有圖片就回傳空字串"""
+    raw_pic = str(prod.get("PicB") or "").strip().lstrip("/")
     if not raw_pic:
-        return "沒有圖片"
+        return ""
     return f"{PHOTO_BASE_URL}/{raw_pic}"
 
 
@@ -76,7 +67,7 @@ def fetch_ecapi_mp_batch(
                     "id": ",".join(chunk),
                     "fields": PROD_FIELDS,
                 },
-                headers=HEADERS,
+                impersonate="chrome",
                 timeout=timeout,
             )
             resp.raise_for_status()
@@ -119,9 +110,7 @@ def fetch_pchome_pages(
     """從 start_page 開始連續抓取最多 max_pages 頁；品名/連結/圖片用搜尋 API，原價與售價由 ecapi-cdn 與搜尋列表互補"""
     clean_kw = keyword.strip()
     if not clean_kw:
-        return pd.DataFrame(
-            columns=["品名", "平台", "原價", "售價", "連結", "圖片", "折扣(%)"]
-        )
+        return pd.DataFrame(columns=["品名", "平台", "原價", "售價", "連結", "圖片", "折扣(%)"])
 
     query_str = f'"{clean_kw}"' if exact_match else clean_kw
     rows = []
@@ -136,7 +125,7 @@ def fetch_pchome_pages(
                     "pageCount": page_count,
                     "sort": "sale/dc",  # 有貨優先
                 },
-                headers=HEADERS,
+                impersonate="chrome",
                 timeout=10,
             )
             resp.raise_for_status()
@@ -178,11 +167,7 @@ def fetch_pchome_pages(
         mask = pd.Series(True, index=df.index)
 
         for w in words:
-            mask &= (
-                df["品名"]
-                .astype(str)
-                .str.contains(w, case=False, na=False, regex=False)
-            )
+            mask &= df["品名"].astype(str).str.contains(w, case=False, na=False, regex=False)
 
         df = df[mask].reset_index(drop=True)
 
@@ -246,3 +231,25 @@ def search_pchome(keyword: str, page: int = 1, max_pages: int = 3) -> pd.DataFra
         exact_match=False,
         use_ecapi_price=True,
     )
+
+
+if __name__ == "__main__":
+    kw = input("請輸入搜尋關鍵字（直接 Enter 預設『筆電』）：").strip() or "筆電"
+
+    df = fetch_pchome_pages(
+        keyword=kw,
+        start_page=1,
+        max_pages=5,
+        page_count=50,
+        exact_match=False,
+        use_ecapi_price=True,
+    )
+
+    Path("data").mkdir(exist_ok=True)
+    output_path = Path("data/pchome.csv")
+    df.to_csv(output_path, index=False, encoding="utf-8-sig")
+
+    print(f"關鍵字「{kw}」共抓到 {len(df)} 筆資料")
+    print(f"已存檔至 {output_path}")
+    if not df.empty:
+        print(df[["品名", "原價", "售價", "折扣(%)"]].head())
