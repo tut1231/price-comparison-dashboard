@@ -10,7 +10,7 @@ from thefuzz import fuzz
 from B2C_scrapers.books import search_books_links
 from B2C_scrapers.momo import search_momo
 from B2C_scrapers.PChome import search_pchome
-from B2C_scrapers.yahoo import fetch_yahoo_search
+from B2C_scrapers.yahoo import search_yahoo
 
 PLATFORMS = [
     "PChome 24h 購物",
@@ -91,11 +91,7 @@ def _extract_model_tokens(title: str) -> list[str]:
     """從商品名稱中萃取出英數字混合型號（例如 EM-2115、S3607AA、RTX5060）"""
     cleaned = _clean_product_title(title)
     tokens = re.findall(r"\b[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*\b", cleaned)
-    return [
-        t
-        for t in tokens
-        if len(t) >= 4 and re.search(r"[A-Za-z]", t) and re.search(r"\d", t)
-    ]
+    return [t for t in tokens if len(t) >= 4 and re.search(r"[A-Za-z]", t) and re.search(r"\d", t)]
 
 
 def _build_compare_search_query(title: str) -> str:
@@ -111,7 +107,7 @@ def _build_compare_search_query(title: str) -> str:
 def _normalize_platform_data(raw_data: Any, platform_name: str) -> pd.DataFrame:
     """將各平台爬蟲回傳結果轉成統一欄位格式。
 
-    若無有效原價，『原始定價』與『折扣率』皆保留為 NaN（顯示為「—」）。
+    若無有效原價（或原價 <= 售價），『原始定價』與『折扣率』皆保留為 NaN（顯示為「—」）。
     """
     if raw_data is None:
         return pd.DataFrame(columns=COLUMNS)
@@ -122,32 +118,33 @@ def _normalize_platform_data(raw_data: Any, platform_name: str) -> pd.DataFrame:
 
     sale_raw_list = [
         _to_float_or_nan(v)
-        for v in _pick_series(
-            df, ["折後售價", "售價", "P", "Price", "sale_price"], math.nan
-        )
+        for v in _pick_series(df, ["折後售價", "售價", "P", "Price", "sale_price"], math.nan)
     ]
     sale_list = [v if not math.isnan(v) and v > 0 else math.nan for v in sale_raw_list]
 
     orig_raw_list = [
         _to_float_or_nan(v)
-        for v in _pick_series(
-            df, ["原始定價", "原價", "M", "OriginPrice", "orig_price"], math.nan
-        )
+        for v in _pick_series(df, ["原始定價", "原價", "M", "OriginPrice", "orig_price"], math.nan)
     ]
-    has_orig_list = [not math.isnan(v) and v > 0 for v in orig_raw_list]
-    orig_list = [
-        orig_raw_list[i] if has_orig_list[i] else math.nan
+    has_valid_orig = [
+        not math.isnan(orig_raw_list[i])
+        and orig_raw_list[i] > 0
+        and (math.isnan(sale_list[i]) or orig_raw_list[i] > sale_list[i])
         for i in range(len(orig_raw_list))
+    ]
+    orig_list = [
+        orig_raw_list[i] if has_valid_orig[i] else math.nan for i in range(len(orig_raw_list))
     ]
 
     has_discount_col = any(col in df.columns for col in ["折扣率", "折扣(%)"])
     if has_discount_col:
         raw_disc_list = [
-            _to_float_or_nan(v)
-            for v in _pick_series(df, ["折扣率", "折扣(%)"], math.nan)
+            _to_float_or_nan(v) for v in _pick_series(df, ["折扣率", "折扣(%)"], math.nan)
         ]
         disc_list = [
-            raw_disc_list[i] if has_orig_list[i] else math.nan
+            raw_disc_list[i]
+            if (has_valid_orig[i] and not math.isnan(raw_disc_list[i]) and raw_disc_list[i] > 0)
+            else math.nan
             for i in range(len(raw_disc_list))
         ]
     else:
@@ -156,7 +153,7 @@ def _normalize_platform_data(raw_data: Any, platform_name: str) -> pd.DataFrame:
             s_val = sale_list[i]
             o_val = orig_list[i]
             if (
-                has_orig_list[i]
+                has_valid_orig[i]
                 and not math.isnan(s_val)
                 and not math.isnan(o_val)
                 and o_val > s_val
@@ -167,20 +164,22 @@ def _normalize_platform_data(raw_data: Any, platform_name: str) -> pd.DataFrame:
 
     normalized = pd.DataFrame(
         {
-            "商品圖片": _pick_series(
-                df, ["商品圖片", "圖片", "image_url", "image", "img"], ""
-            ),
+            "商品圖片": _pick_series(df, ["商品圖片", "圖片", "image_url", "image", "img"], ""),
             "商品品名": _pick_series(df, ["商品品名", "品名", "title", "Name"], ""),
             "通路名稱": platform_name,
             "原始定價": pd.Series(orig_list, index=df.index, dtype="float64"),
             "折後售價": pd.Series(sale_list, index=df.index, dtype="float64"),
             "折扣率": pd.Series(disc_list, index=df.index, dtype="float64"),
-            "商品連結": _pick_series(
-                df, ["商品連結", "連結", "product_url", "url"], ""
-            ),
+            "商品連結": _pick_series(df, ["商品連結", "連結", "product_url", "url", "link"], ""),
         }
     )
     return pd.DataFrame(normalized[COLUMNS])
+
+
+def _title_has_all_words(title: str, keyword: str) -> bool:
+    """關鍵字拆成詞，每個詞都出現在品名裡才算符合（不分大小寫）"""
+    text = title.lower()
+    return all(word in text for word in keyword.lower().split())
 
 
 @st.cache_data(ttl="1h", show_spinner=False)
@@ -189,7 +188,7 @@ def _cached_comparison_data(
     platforms: tuple[str, ...],
 ) -> pd.DataFrame:
     """實際負責抓取與快取多平台資料的底層函式"""
-    clean_kw = "".join((query_keyword or "").split())  # 去空白
+    clean_kw = " ".join((query_keyword or "").split())
     if not clean_kw or not platforms:
         return pd.DataFrame(columns=COLUMNS)
 
@@ -215,9 +214,7 @@ def _cached_comparison_data(
 
     if "Yahoo 奇摩購物中心" in platforms:
         try:
-            raw_yahoo = fetch_yahoo_search(
-                clean_kw, page=1, sort="price", exact_match=False
-            )
+            raw_yahoo = search_yahoo(clean_kw, page=1, sort="price", keyword_filter=False)
             yahoo_df = _normalize_platform_data(raw_yahoo, "Yahoo 奇摩購物中心")
             if not yahoo_df.empty:
                 frames.append(yahoo_df)
@@ -236,19 +233,13 @@ def _cached_comparison_data(
     if not frames:
         return pd.DataFrame(columns=COLUMNS)
 
-    merged_df = pd.DataFrame(pd.concat(frames, ignore_index=True))
-    kw_lower = clean_kw.lower()
-    matched_records: list[dict[str, Any]] = []
-    for raw_rec in merged_df.to_dict("records"):
-        rec = _to_str_dict(raw_rec)
-        prod_name = str(rec.get("商品品名", ""))
-        if kw_lower in prod_name.lower():
-            matched_records.append(rec)
-
-    if not matched_records:
+    merged_df = pd.concat(frames, ignore_index=True)
+    matched_df = merged_df[
+        merged_df["商品品名"].astype(str).apply(_title_has_all_words, keyword=clean_kw)
+    ]
+    if matched_df.empty:
         return pd.DataFrame(columns=COLUMNS)
-
-    return pd.DataFrame(matched_records)[COLUMNS].reset_index(drop=True)
+    return matched_df[COLUMNS].reset_index(drop=True)
 
 
 def fetch_raw_comparison_data(
@@ -268,7 +259,7 @@ def filter_and_sort_data(
     budget_limit: int,
     sort_option: str,
 ) -> pd.DataFrame:
-    """在本地端執行預算篩選與排序；缺少原價/折扣率的商品排在最後"""
+    """在本地端執行預算篩選與排序；缺少原價/折扣率的商品永遠排在最後"""
     if df.empty:
         return pd.DataFrame(columns=COLUMNS)
 
@@ -289,19 +280,24 @@ def filter_and_sort_data(
     filtered["折後售價"] = pd.to_numeric(filtered["折後售價"], errors="coerce")
     filtered["原始定價"] = pd.to_numeric(filtered["原始定價"], errors="coerce")
     filtered["折扣率"] = pd.to_numeric(filtered["折扣率"], errors="coerce")
+    filtered["_missing_orig"] = filtered["原始定價"].isna()
 
     if sort_option == "最低價格優先":
         sorted_df = filtered.sort_values(
-            by="折後售價", ascending=True, na_position="last"
+            by=["折後售價", "_missing_orig"],
+            ascending=[True, True],
+            na_position="last",
         )
     elif sort_option == "折扣深度優先":
         sorted_df = filtered.sort_values(
-            by="折扣率", ascending=False, na_position="last"
+            by=["_missing_orig", "折扣率", "折後售價"],
+            ascending=[True, False, True],
+            na_position="last",
         )
     else:
         sorted_df = filtered
 
-    return pd.DataFrame(sorted_df).reset_index(drop=True)
+    return pd.DataFrame(sorted_df[COLUMNS]).reset_index(drop=True)
 
 
 def match_similar_products(
@@ -353,7 +349,7 @@ def match_similar_products(
 
 def build_single_product_diff_chart(matched_df: pd.DataFrame) -> plt.Figure:
     """繪製同款商品各通路價格對比圖（含全網最低價基準線與價差百分比標註）"""
-    fig, ax = plt.subplots(figsize=(10, 3.8))
+    fig, ax = plt.subplots(figsize=(10, 4.2))
 
     plot_records = [_to_str_dict(r) for r in matched_df.head(8).to_dict("records")]
     prices: list[float] = [
@@ -363,34 +359,41 @@ def build_single_product_diff_chart(matched_df: pd.DataFrame) -> plt.Figure:
         for r in plot_records
     ]
     min_price = min(prices) if prices else 0.0
+    max_p = max(prices) if prices else 0.0
 
     labels = [
-        f"{r.get('通路名稱', '')}\n{str(r.get('商品品名', ''))[:12]}..."
-        for r in plot_records
+        f"{r.get('通路名稱', '')}\n{str(r.get('商品品名', ''))[:12]}..." for r in plot_records
     ]
     colors = ["#10B981" if p == min_price else "#3B82F6" for p in prices]
 
-    bars = ax.bar(range(len(labels)), prices, color=colors, width=0.52)
+    bars = ax.bar(range(len(labels)), prices, color=colors, width=0.52, zorder=2)
     ax.set_xticks(range(len(labels)))
     ax.set_xticklabels(labels, fontsize=9)
     ax.set_ylabel("折後售價（元）")
-    ax.set_title("同款商品各平台價格與最低價基準線對比")
-    ax.grid(axis="y", linestyle="--", alpha=0.4)
+    ax.set_title("同款商品各平台價格與最低價基準線對比", pad=28)
+    ax.grid(axis="y", linestyle="--", alpha=0.4, zorder=0)
 
     if min_price > 0:
         ax.axhline(
             min_price,
             color="#EF4444",
             linestyle="--",
-            linewidth=1.3,
+            linewidth=1.2,
+            alpha=0.75,
+            zorder=1,
             label=f"全網最低基準線：${int(min_price):,}",
         )
-        ax.legend(loc="upper right")
+        # 將圖例放在圖表框線外上方，避免遮擋右側最高柱狀圖與文字
+        ax.legend(
+            loc="lower right",
+            bbox_to_anchor=(1.0, 1.02),
+            frameon=True,
+        )
 
-    max_p = max(prices) if prices else 0.0
     if max_p > 0:
-        ax.set_ylim(0, max_p * 1.22)
+        ax.set_ylim(0, max_p * 1.25)
 
+    text_offset = max_p * 0.025 if max_p > 0 else 2.0
     for bar, val in zip(bars, prices):
         if 0 < min_price < val:
             diff_pct = (val - min_price) / min_price * 100
@@ -399,12 +402,19 @@ def build_single_product_diff_chart(matched_df: pd.DataFrame) -> plt.Figure:
             tag = f"${int(val):,}\n(最低價)"
         ax.text(
             bar.get_x() + bar.get_width() / 2,
-            val,
+            val + text_offset,
             tag,
             ha="center",
             va="bottom",
             fontsize=8.5,
             fontweight="bold",
+            zorder=3,
+            bbox={
+                "boxstyle": "round,pad=0.15",
+                "facecolor": "white",
+                "edgecolor": "none",
+                "alpha": 0.85,
+            },
         )
 
     fig.tight_layout()
@@ -415,14 +425,10 @@ def render_kpi_summary(df: pd.DataFrame) -> None:
     """顯示頂部比價摘要指標"""
     records = [_to_str_dict(r) for r in df.to_dict("records")]
     prices = [
-        p
-        for p in (_to_float_or_nan(r.get("折後售價")) for r in records)
-        if not math.isnan(p)
+        p for p in (_to_float_or_nan(r.get("折後售價")) for r in records) if not math.isnan(p)
     ]
     discounts = [
-        d
-        for d in (_to_float_or_nan(r.get("折扣率")) for r in records)
-        if not math.isnan(d)
+        d for d in (_to_float_or_nan(r.get("折扣率")) for r in records) if not math.isnan(d)
     ]
 
     min_price = int(min(prices)) if prices else 0
@@ -469,11 +475,9 @@ def render_biggo_feebee_cards(
             url = str(item.get("商品連結", "") or "").strip()
 
             has_orig = not math.isnan(orig_val) and orig_val > 0
-            has_disc = has_orig and not math.isnan(disc_val)
+            has_disc = has_orig and not math.isnan(disc_val) and disc_val > 0
             is_lowest = (
-                not math.isnan(min_price)
-                and not math.isnan(sale_val)
-                and sale_val == min_price
+                not math.isnan(min_price) and not math.isnan(sale_val) and sale_val == min_price
             )
 
             with col, st.container(border=True):
@@ -488,7 +492,7 @@ def render_biggo_feebee_cards(
                 badges: list[str] = []
                 if is_lowest:
                     badges.append("🏷️ **目前最低價**")
-                if has_disc and disc_val > 0:
+                if has_disc:
                     badges.append(f"🔥 **省 {disc_val:.1f}%**")
                 if has_sim:
                     badges.append(f"🎯 **規格相似度 {sim_int}%**")
@@ -539,11 +543,12 @@ def render_single_product_comparison_view(
     with top_right:
         sim_threshold = _to_int(
             st.slider(
-                label="同款規格模糊比對嚴格度（thefuzz 相似度門檻 %）",
+                label="同款商品相似度（%）",
                 min_value=50,
                 max_value=95,
                 value=70,
                 step=5,
+                help="數值越高代表商品名稱必須越相近才會被視為同款；若找不到他平台商品可適度調低。",
             ),
             default=70,
         )
@@ -569,12 +574,9 @@ def render_single_product_comparison_view(
         with info_txt:
             st.subheader(target_title)
             base_sale = _to_float_or_nan(target_item.get("折後售價"))
-            base_sale_text = (
-                f"${int(base_sale):,}" if not math.isnan(base_sale) else "—"
-            )
+            base_sale_text = f"${int(base_sale):,}" if not math.isnan(base_sale) else "—"
             st.write(
-                f"基準通路：**{target_item.get('通路名稱', '')}** ｜ "
-                f"基準售價：**{base_sale_text}**"
+                f"基準通路：**{target_item.get('通路名稱', '')}** ｜ 基準售價：**{base_sale_text}**"
             )
 
     matched_df = match_similar_products(
@@ -582,6 +584,24 @@ def render_single_product_comparison_view(
         target_item=target_item,
         threshold=sim_threshold,
     )
+
+    budget_limit = _to_int(st.session_state.get("max_budget_slider"), default=MAX_SLIDER_BUDGET)
+    sort_option = str(st.session_state.get("sort_by_select") or "最低價格優先")
+    if not matched_df.empty and 0 < budget_limit < MAX_SLIDER_BUDGET:
+        matched_df = matched_df[
+            matched_df["折後售價"].notna() & (matched_df["折後售價"] <= float(budget_limit))
+        ].reset_index(drop=True)
+    if not matched_df.empty and sort_option == "折扣深度優先":
+        matched_df["_missing_orig"] = matched_df["原始定價"].isna()
+        matched_df = (
+            matched_df.sort_values(
+                by=["_missing_orig", "折扣率", "折後售價"],
+                ascending=[True, False, True],
+                na_position="last",
+            )
+            .drop(columns=["_missing_orig"])
+            .reset_index(drop=True)
+        )
 
     if matched_df.empty:
         st.warning("目前門檻下找不到其他相似商品，請試著調低上方相似度門檻。")
@@ -597,9 +617,7 @@ def render_single_product_comparison_view(
     max_p = int(max(prices)) if prices else 0
     spread = max_p - min_p
     spread_pct = (spread / min_p * 100) if min_p > 0 else 0.0
-    platform_cnt = len(
-        {str(r.get("通路名稱", "")) for r in matched_records if r.get("通路名稱")}
-    )
+    platform_cnt = len({str(r.get("通路名稱", "")) for r in matched_records if r.get("通路名稱")})
 
     k1, k2, k3, k4 = st.columns(4)
     k1.metric("比對到同款商品", f"{len(matched_df)} 筆（跨 {platform_cnt} 通路）")
@@ -723,9 +741,7 @@ def render_paginated_cards(df: pd.DataFrame, cols_per_row: int = 2) -> None:
     total_items = len(df)
     records = [_to_str_dict(r) for r in df.to_dict("records")]
     prices = [
-        p
-        for p in (_to_float_or_nan(r.get("折後售價")) for r in records)
-        if not math.isnan(p)
+        p for p in (_to_float_or_nan(r.get("折後售價")) for r in records) if not math.isnan(p)
     ]
     min_price = min(prices) if prices else math.nan
 
@@ -812,6 +828,7 @@ with price_col:
             max_value=MAX_SLIDER_BUDGET,
             value=MAX_SLIDER_BUDGET,
             step=1000,
+            key="max_budget_slider",
         ),
         default=MAX_SLIDER_BUDGET,
     )
@@ -820,20 +837,22 @@ with col_sort:
         st.selectbox(
             label="排序方式",
             options=["最低價格優先", "折扣深度優先"],
+            key="sort_by_select",
         )
         or "最低價格優先"
     )
 
-current_query_signature = (
-    clean_keyword,
-    tuple(selected_platforms),
-    max_budget,
-    sort_by,
-)
-if st.session_state.get("last_query_signature") != current_query_signature:
-    st.session_state.last_query_signature = current_query_signature
+# 只有「搜尋關鍵字」改變時，才退出單品比對模式
+if st.session_state.get("last_search_keyword") != clean_keyword:
+    st.session_state.last_search_keyword = clean_keyword
     st.session_state.card_page = 1
     st.session_state.selected_compare_item = None
+
+# 更改平台、價格上限或排序時，只重設列表分頁回第 1 頁，不退出單品比對模式
+current_filter_signature = (tuple(selected_platforms), max_budget, sort_by)
+if st.session_state.get("last_filter_signature") != current_filter_signature:
+    st.session_state.last_filter_signature = current_filter_signature
+    st.session_state.card_page = 1
 
 st.divider()
 
@@ -854,6 +873,12 @@ if not clean_keyword:
     st.caption("請輸入商品名稱或型號關鍵字開始查詢。")
 elif not selected_platforms:
     st.warning("請至少勾選一個電商平台。")
+elif st.session_state.get("selected_compare_item") is not None:
+    render_single_product_comparison_view(
+        all_df=result_df,
+        target_item=st.session_state.selected_compare_item,
+        platforms=tuple(selected_platforms),
+    )
 elif result_df.empty:
     st.warning(
         f"查無「{clean_keyword}」的比價資料或尚未取得有效回傳"
@@ -872,14 +897,21 @@ else:
     with tab_cards:
         render_paginated_cards(result_df, cols_per_row=2)
     with tab_table:
+        table_df = result_df.copy()
+        table_df["原始定價"] = table_df["原始定價"].apply(
+            lambda v: f"${int(v):,}" if pd.notna(v) and float(v) > 0 else "—"
+        )
+        table_df["折後售價"] = table_df["折後售價"].apply(
+            lambda v: f"${int(v):,}" if pd.notna(v) and float(v) > 0 else "—"
+        )
+        table_df["折扣率"] = table_df["折扣率"].apply(
+            lambda v: f"{float(v):.1f}%" if pd.notna(v) and float(v) > 0 else "—"
+        )
         st.dataframe(
-            result_df,
+            table_df,
             use_container_width=True,
             column_config={
                 "商品圖片": st.column_config.ImageColumn("商品圖片", width="small"),
                 "商品連結": st.column_config.LinkColumn("商品連結"),
-                "原始定價": st.column_config.NumberColumn("原始定價", format="$%d"),
-                "折後售價": st.column_config.NumberColumn("折後售價", format="$%d"),
-                "折扣率": st.column_config.NumberColumn("折扣率", format="%.1f%%"),
             },
         )
