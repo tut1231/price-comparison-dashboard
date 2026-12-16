@@ -258,8 +258,9 @@ def filter_and_sort_data(
     df: pd.DataFrame,
     budget_limit: int,
     sort_option: str,
+    keyword: str = "",
 ) -> pd.DataFrame:
-    """在本地端執行預算篩選與排序；缺少原價/折扣率的商品永遠排在最後"""
+    """在本地端執行預算篩選與排序；缺少原價/折扣率的商品在折扣排序時排在最後"""
     if df.empty:
         return pd.DataFrame(columns=COLUMNS)
 
@@ -282,10 +283,25 @@ def filter_and_sort_data(
     filtered["折扣率"] = pd.to_numeric(filtered["折扣率"], errors="coerce")
     filtered["_missing_orig"] = filtered["原始定價"].isna()
 
-    if sort_option == "最低價格優先":
+    if sort_option == "最相關":
+        filtered["_relevance"] = (
+            filtered["商品品名"].astype(str).apply(_calc_keyword_relevance, keyword=keyword)
+        )
+        sorted_df = filtered.sort_values(
+            by=["_relevance", "折後售價"],
+            ascending=[False, True],
+            na_position="last",
+        )
+    elif sort_option == "最低價格優先":
         sorted_df = filtered.sort_values(
             by=["折後售價", "_missing_orig"],
             ascending=[True, True],
+            na_position="last",
+        )
+    elif sort_option == "價格高到低":
+        sorted_df = filtered.sort_values(
+            by=["折後售價", "_missing_orig"],
+            ascending=[False, True],
             na_position="last",
         )
     elif sort_option == "折扣深度優先":
@@ -298,6 +314,26 @@ def filter_and_sort_data(
         sorted_df = filtered
 
     return pd.DataFrame(sorted_df[COLUMNS]).reset_index(drop=True)
+
+
+def _calc_keyword_relevance(title: str, keyword: str) -> int:
+    """計算商品品名與搜尋關鍵字的相關度分數（0~100），供「最相關」排序使用"""
+    clean_title = _clean_product_title(title).lower()
+    clean_kw = _clean_product_title(keyword).lower()
+    if not clean_title or not clean_kw:
+        return 0
+
+    # 完整關鍵字子字串直接命中給予基礎高分
+    exact_bonus = 20 if clean_kw in clean_title else 0
+    # 越靠前出現關鍵字越相關
+    pos = clean_title.find(clean_kw)
+    pos_bonus = max(0, 10 - pos // 5) if pos >= 0 else 0
+
+    set_score = fuzz.token_set_ratio(clean_kw, clean_title)
+    partial_score = fuzz.partial_ratio(clean_kw, clean_title)
+    base_score = round(set_score * 0.65 + partial_score * 0.35)
+
+    return min(100, base_score + exact_bonus + pos_bonus)
 
 
 def match_similar_products(
@@ -836,10 +872,10 @@ with col_sort:
     sort_by = str(
         st.selectbox(
             label="排序方式",
-            options=["最低價格優先", "折扣深度優先"],
+            options=["最相關", "最低價格優先", "價格高到低", "折扣深度優先"],
             key="sort_by_select",
         )
-        or "最低價格優先"
+        or "最相關"
     )
 
 # 只有「搜尋關鍵字」改變時，才退出單品比對模式
@@ -865,6 +901,7 @@ result_df = filter_and_sort_data(
     df=raw_df,
     budget_limit=max_budget,
     sort_option=sort_by,
+    keyword=clean_keyword,
 )
 
 # 6. 比價結果呈現區
