@@ -256,22 +256,27 @@ def fetch_raw_comparison_data(
 
 def filter_and_sort_data(
     df: pd.DataFrame,
-    budget_limit: int,
+    min_budget: int,
+    max_budget: int,
+    dynamic_max: int,
+    dynamic_min: int,
     sort_option: str,
     keyword: str = "",
 ) -> pd.DataFrame:
-    """在本地端執行預算篩選與排序；缺少原價/折扣率的商品在折扣排序時排在最後"""
+    """在本地端執行雙向預算區間篩選與排序；缺少原價/折扣率的商品在折扣排序時排在最後"""
     if df.empty:
         return pd.DataFrame(columns=COLUMNS)
 
     records = [_to_str_dict(r) for r in df.to_dict("records")]
-    if 0 < budget_limit < MAX_SLIDER_BUDGET:
-        budget_f = float(budget_limit)
+    is_full_range = min_budget <= dynamic_min and max_budget >= dynamic_max
+    if not is_full_range:
+        min_f = float(min_budget)
+        max_f = float(max_budget)
         records = [
             r
             for r in records
             if not math.isnan(_to_float_or_nan(r.get("折後售價")))
-            and _to_float_or_nan(r.get("折後售價")) <= budget_f
+            and min_f <= _to_float_or_nan(r.get("折後售價")) <= max_f
         ]
 
     if not records:
@@ -316,6 +321,51 @@ def filter_and_sort_data(
     return pd.DataFrame(sorted_df[COLUMNS]).reset_index(drop=True)
 
 
+def _calc_dynamic_budget_bounds(df: pd.DataFrame) -> tuple[int, int, int]:
+    """依據查詢結果動態計算價格滑桿的 (下限, 上限, step 刻度)"""
+    if df.empty or "折後售價" not in df.columns:
+        return 0, MAX_SLIDER_BUDGET, 1000
+
+    prices = pd.to_numeric(df["折後售價"], errors="coerce").dropna()
+    valid_prices = prices[prices > 0]
+    if valid_prices.empty:
+        return 0, MAX_SLIDER_BUDGET, 1000
+
+    raw_min = float(valid_prices.min())
+    raw_max = float(valid_prices.max())
+
+    # 避免 min == max 導致 Streamlit st.slider 報錯（min_value 必須小於 max_value）
+    if raw_min >= raw_max:
+        lower = max(0, int(math.floor(raw_min / 100) * 100))
+        upper = lower + 500
+        return lower, upper, 50
+
+    # 依價格跨度決定合適的 step 與取整單位
+    span = raw_max - raw_min
+    if span <= 2000:
+        step = 50
+        unit = 50
+    elif span <= 10000:
+        step = 100
+        unit = 100
+    elif span <= 50000:
+        step = 500
+        unit = 500
+    elif span <= 200000:
+        step = 1000
+        unit = 1000
+    else:
+        step = 5000
+        unit = 5000
+
+    lower = 0 if raw_min <= unit else int(math.floor(raw_min / unit) * unit)
+    upper = int(math.ceil(raw_max / unit) * unit)
+    if upper <= lower:
+        upper = lower + step
+
+    return lower, upper, int(step)
+
+
 def _calc_keyword_relevance(title: str, keyword: str) -> int:
     """計算商品品名與搜尋關鍵字的相關度分數（0~100），供「最相關」排序使用"""
     clean_title = _clean_product_title(title).lower()
@@ -323,9 +373,7 @@ def _calc_keyword_relevance(title: str, keyword: str) -> int:
     if not clean_title or not clean_kw:
         return 0
 
-    # 完整關鍵字子字串直接命中給予基礎高分
     exact_bonus = 20 if clean_kw in clean_title else 0
-    # 越靠前出現關鍵字越相關
     pos = clean_title.find(clean_kw)
     pos_bonus = max(0, 10 - pos // 5) if pos >= 0 else 0
 
@@ -419,7 +467,6 @@ def build_single_product_diff_chart(matched_df: pd.DataFrame) -> plt.Figure:
             zorder=1,
             label=f"全網最低基準線：${int(min_price):,}",
         )
-        # 將圖例放在圖表框線外上方，避免遮擋右側最高柱狀圖與文字
         ax.legend(
             loc="lower right",
             bbox_to_anchor=(1.0, 1.02),
@@ -621,12 +668,17 @@ def render_single_product_comparison_view(
         threshold=sim_threshold,
     )
 
-    budget_limit = _to_int(st.session_state.get("max_budget_slider"), default=MAX_SLIDER_BUDGET)
+    # 同步套用目前雙向預算區間與排序設定
+    budget_range = st.session_state.get("budget_range_slider")
     sort_option = str(st.session_state.get("sort_by_select") or "最低價格優先")
-    if not matched_df.empty and 0 < budget_limit < MAX_SLIDER_BUDGET:
+    if not matched_df.empty and isinstance(budget_range, tuple) and len(budget_range) == 2:
+        min_limit, max_limit = float(budget_range[0]), float(budget_range[1])
         matched_df = matched_df[
-            matched_df["折後售價"].notna() & (matched_df["折後售價"] <= float(budget_limit))
+            matched_df["折後售價"].notna()
+            & (matched_df["折後售價"] >= min_limit)
+            & (matched_df["折後售價"] <= max_limit)
         ].reset_index(drop=True)
+
     if not matched_df.empty and sort_option == "折扣深度優先":
         matched_df["_missing_orig"] = matched_df["原始定價"].isna()
         matched_df = (
@@ -640,7 +692,7 @@ def render_single_product_comparison_view(
         )
 
     if matched_df.empty:
-        st.warning("目前門檻下找不到其他相似商品，請試著調低上方相似度門檻。")
+        st.warning("目前門檻或價格區間下找不到其他相似商品，請試著調低相似度門檻或放寬價格區間。")
         return
 
     matched_records = [_to_str_dict(r) for r in matched_df.to_dict("records")]
@@ -837,9 +889,16 @@ def render_paginated_cards(df: pd.DataFrame, cols_per_row: int = 2) -> None:
     _render_pagination_bar(total_pages, key_prefix="bottom_cards")
 
 
-# 2. 標題與四大電商通路說明
-st.title("🛒跨電商平台商品比價、折扣深度分析與促銷價差儀表板")
-st.caption(f"支援通路：{'、'.join(PLATFORMS)}")
+# 2. 標題與四大電商通路說明（右側放重新抓取按鈕）
+title_col, refresh_col = st.columns([5, 1], vertical_alignment="bottom")
+with title_col:
+    st.title("🛒跨電商平台商品比價、折扣深度分析與促銷價差儀表板")
+    st.caption(f"支援通路：{'、'.join(PLATFORMS)}")
+with refresh_col:
+    if st.button("🔄 重新抓取最新價格", use_container_width=True):
+        st.cache_data.clear()
+        st.toast("已清除快取，正在重新抓取最新價格...")
+        st.rerun()
 
 # 3. 搜尋關鍵字與平台篩選
 keyword = st.text_input(
@@ -854,19 +913,34 @@ selected_platforms = st.multiselect(
     default=PLATFORMS,
 )
 
-# 4. 預算滑桿與排序選單
+# 只有「搜尋關鍵字」改變時，才退出單品比對模式並重設分頁
+if st.session_state.get("last_search_keyword") != clean_keyword:
+    st.session_state.last_search_keyword = clean_keyword
+    st.session_state.card_page = 1
+    st.session_state.selected_compare_item = None
+
+# 先取得原始查詢資料（走快取），以動態決定價格滑桿上下限
+raw_df = fetch_raw_comparison_data(
+    query_keyword=clean_keyword,
+    platforms=tuple(selected_platforms),
+)
+dynamic_min, dynamic_max, slider_step = _calc_dynamic_budget_bounds(raw_df)
+
+range_context = (clean_keyword, tuple(selected_platforms), dynamic_min, dynamic_max)
+if st.session_state.get("last_range_context") != range_context:
+    st.session_state.last_range_context = range_context
+    st.session_state.budget_range_slider = (dynamic_min, dynamic_max)
+
+# 4. 雙向價格區間滑桿與排序選單
 price_col, col_sort = st.columns([2, 1])
 with price_col:
-    max_budget = _to_int(
-        st.slider(
-            label="請選擇商品價格上限（元）",
-            min_value=0,
-            max_value=MAX_SLIDER_BUDGET,
-            value=MAX_SLIDER_BUDGET,
-            step=1000,
-            key="max_budget_slider",
-        ),
-        default=MAX_SLIDER_BUDGET,
+    min_budget, max_budget = st.slider(
+        label=f"請選擇商品價格區間（元｜範圍 ${dynamic_min:,} ~ ${dynamic_max:,}）",
+        min_value=dynamic_min,
+        max_value=dynamic_max,
+        value=(dynamic_min, dynamic_max),
+        step=slider_step,
+        key="budget_range_slider",
     )
 with col_sort:
     sort_by = str(
@@ -878,34 +952,29 @@ with col_sort:
         or "最相關"
     )
 
-# 只有「搜尋關鍵字」改變時，才退出單品比對模式
-if st.session_state.get("last_search_keyword") != clean_keyword:
-    st.session_state.last_search_keyword = clean_keyword
-    st.session_state.card_page = 1
-    st.session_state.selected_compare_item = None
-
-# 更改平台、價格上限或排序時，只重設列表分頁回第 1 頁，不退出單品比對模式
-current_filter_signature = (tuple(selected_platforms), max_budget, sort_by)
+current_filter_signature = (tuple(selected_platforms), min_budget, max_budget, sort_by)
 if st.session_state.get("last_filter_signature") != current_filter_signature:
     st.session_state.last_filter_signature = current_filter_signature
     st.session_state.card_page = 1
 
 st.divider()
 
-# 5. 查詢結果取得
-raw_df = fetch_raw_comparison_data(
-    query_keyword=clean_keyword,
-    platforms=tuple(selected_platforms),
-)
+# 5. 本地端依價格區間與排序過濾
 result_df = filter_and_sort_data(
     df=raw_df,
-    budget_limit=max_budget,
+    min_budget=min_budget,
+    max_budget=max_budget,
+    dynamic_max=dynamic_max,
+    dynamic_min=dynamic_min,
     sort_option=sort_by,
     keyword=clean_keyword,
 )
 
 # 6. 比價結果呈現區
-st.header("📋 比價結果清單", divider="gray")
+section_title = f"📋 「{clean_keyword}」比價結果" if clean_keyword else "📋 比價結果"
+st.header(section_title, divider="gray")
+st.caption("※ 價格與折扣率依各通路公開標價計算，實際滿額折抵、折價券與回饋點數以商品頁結帳為準。")
+
 if not clean_keyword:
     st.caption("請輸入商品名稱或型號關鍵字開始查詢。")
 elif not selected_platforms:
@@ -919,13 +988,7 @@ elif st.session_state.get("selected_compare_item") is not None:
 elif result_df.empty:
     st.warning(
         f"查無「{clean_keyword}」的比價資料或尚未取得有效回傳"
-        f"（平台：{', '.join(selected_platforms)}｜預算上限：${max_budget:,}｜排序：{sort_by}）。"
-    )
-elif st.session_state.get("selected_compare_item") is not None:
-    render_single_product_comparison_view(
-        all_df=result_df,
-        target_item=st.session_state.selected_compare_item,
-        platforms=tuple(selected_platforms),
+        f"（平台：{', '.join(selected_platforms)}｜價格區間：${min_budget:,} ~ ${max_budget:,}｜排序：{sort_by}）。"
     )
 else:
     render_kpi_summary(result_df)
