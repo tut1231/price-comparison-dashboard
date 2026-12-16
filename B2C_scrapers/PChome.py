@@ -12,12 +12,10 @@ PHOTO_BASE_URL = "https://cs-a.ecimg.tw"  # 商品圖片 Base URL
 PROD_FIELDS = "Id,Name,Price"  # 為 ecapi-cdn API 的 fields 參數值
 
 
-def _build_photo_url(prod) -> str:
+def _build_photo_url(prod: dict) -> str:
     """組合 PChome 商品圖片網址（使用 PicB 大圖），沒有圖片就回傳空字串"""
     raw_pic = str(prod.get("PicB") or "").strip().lstrip("/")
-    if not raw_pic:
-        return ""
-    return f"{PHOTO_BASE_URL}/{raw_pic}"
+    return f"{PHOTO_BASE_URL}/{raw_pic}" if raw_pic else ""
 
 
 def _extract_mp_from_info(info: dict) -> tuple[float | None, float | None]:
