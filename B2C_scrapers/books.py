@@ -9,10 +9,7 @@ def _build_image_from_item_id(item_id: str) -> str:
     """根據博客來 10 碼商品編號直接組出原始圖檔網址"""
     if not item_id or len(item_id) != 10:
         return ""
-    return (
-        f"https://www.books.com.tw/img/{item_id[:3]}/{item_id[3:6]}/"
-        f"{item_id[6:8]}/{item_id}.jpg"
-    )
+    return f"https://www.books.com.tw/img/{item_id[:3]}/{item_id[3:6]}/{item_id[6:8]}/{item_id}.jpg"
 
 
 def search_books_links(key_word: str, page: int = 1) -> list[dict]:
@@ -52,9 +49,7 @@ def search_books_links(key_word: str, page: int = 1) -> list[dict]:
         match = re.search(r"/item/([A-Za-z0-9]+)", link)
         item_id = match.group(1) if match else ""
 
-        product_url = (
-            f"https://www.books.com.tw/products/{item_id}" if item_id else full_link
-        )
+        product_url = f"https://www.books.com.tw/products/{item_id}" if item_id else full_link
 
         # 2. 優惠價
         price_b = article.select_one("ul.price li b")
